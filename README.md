@@ -7,7 +7,9 @@ Petty is a tiny animated pixel cat for the Windows taskbar. She spends most of h
 ## Controls
 
 - **Left-click** Petty to pet her. She responds with pixel hearts.
-- **Right-click** Petty to open the menu. **Start with Windows** toggles autostart for your Windows account. **Exit** closes Petty.
+- **Hold the left mouse button and drag** to pick Petty up. Release her and she falls back to the taskbar with a little puff of dust.
+- **Right-click** Petty to open the menu. It uses dark mode on Windows 11. Choose **Small**, **Medium**, or **Large** to resize her. **Start with Windows** toggles autostart for your Windows account. **Exit** closes Petty.
+- **Alt+Tab** switches to Petty. Her cat icon also appears in the taskbar.
 
 ## Build and run
 

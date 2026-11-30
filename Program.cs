@@ -17,8 +17,10 @@ internal static class Program
         Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+        Application.SetColorMode(SystemColorMode.Dark);
 
-        using var pet = new PetWindow();
+        using var icon = new Icon(typeof(Program), "Petty.ico");
+        using var pet = new PetWindow { Icon = icon };
         using var session = new ApplicationContext();
         pet.FormClosed += (_, _) => session.ExitThread();
         Application.Run(session);
@@ -30,6 +32,8 @@ sealed class PetWindow : Form
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string AppName = "Petty";
     private const int IdleActionsBetweenWalks = 3;
+    private const int DefaultPetSize = 2;
+    private const double FallAccelerationPerPixel = 720;
     private static readonly Color TransparentPixel = Color.Magenta;
     private static readonly PetActivity[] IdleActions =
     [
@@ -47,11 +51,16 @@ sealed class PetWindow : Form
     private double activityTime;
     private double activityDuration;
     private double? position;
+    private Rectangle? dragThreshold;
+    private Point grabOffset;
+    private double fallTop;
+    private double fallSpeed;
     private int nextIdleAction;
     private int idleActionsBeforeWalk = IdleActionsBetweenWalks;
     private int direction = 1;
     private int frame;
-    private int pixelSize = 2;
+    private int petSize = DefaultPetSize;
+    private int pixelSize = DefaultPetSize;
 
     public PetWindow()
     {
@@ -59,12 +68,29 @@ sealed class PetWindow : Form
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
         AutoScaleMode = AutoScaleMode.None;
-        ShowInTaskbar = false;
-        TopMost = true;
+        ShowInTaskbar = true;
         DoubleBuffered = true;
         BackColor = TransparentPixel;
         TransparencyKey = TransparentPixel;
 
+        ToolStripMenuItem[] sizeItems = [new("Small"), new("Medium"), new("Large")];
+        sizeItems[DefaultPetSize - 1].Checked = true;
+        for (int index = 0; index < sizeItems.Length; index++)
+        {
+            ToolStripMenuItem item = sizeItems[index];
+            int size = index + 1;
+            item.Click += (_, _) =>
+            {
+                petSize = size;
+                foreach (ToolStripMenuItem sizeItem in sizeItems)
+                {
+                    sizeItem.Checked = sizeItem == item;
+                }
+            };
+        }
+
+        menu.Items.AddRange(sizeItems);
+        menu.Items.Add(new ToolStripSeparator());
         startupItem.Click += (_, _) => ToggleStartup();
         menu.Opening += (_, _) => RefreshStartupItem();
         menu.Items.Add(startupItem);
@@ -79,10 +105,86 @@ sealed class PetWindow : Form
 
     protected override bool ShowWithoutActivation => true;
 
-    protected override void OnMouseClick(MouseEventArgs e)
+    protected override void OnMouseDown(MouseEventArgs e)
     {
-        base.OnMouseClick(e);
+        base.OnMouseDown(e);
         if (e.Button == MouseButtons.Left)
+        {
+            Point cursor = PointToScreen(e.Location);
+            Size dragSize = SystemInformation.DragSize;
+            dragThreshold = new Rectangle(cursor.X - dragSize.Width / 2, cursor.Y - dragSize.Height / 2,
+                dragSize.Width, dragSize.Height);
+            grabOffset = e.Location;
+            Capture = true;
+        }
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (dragThreshold.HasValue)
+        {
+            DragTo(PointToScreen(e.Location));
+        }
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (e.Button == MouseButtons.Left && dragThreshold.HasValue)
+        {
+            DragTo(PointToScreen(e.Location));
+            FinishGrab(pet: true);
+        }
+    }
+
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        if (!Capture && dragThreshold.HasValue)
+        {
+            FinishGrab(pet: false);
+        }
+    }
+
+    private void DragTo(Point cursor)
+    {
+        if (dragThreshold is not Rectangle threshold ||
+            (activity != PetActivity.Carried && threshold.Contains(cursor)) ||
+            !TryGetTaskbar(out Rectangle taskbar, out Rectangle screen, out int scale))
+        {
+            return;
+        }
+
+        if (activity != PetActivity.Carried)
+        {
+            ChangeActivity(PetActivity.Carried);
+        }
+
+        int width = PetArt.Width * scale;
+        int height = PetArt.Height * scale;
+        int x = Math.Clamp(cursor.X - grabOffset.X, taskbar.Left, taskbar.Right - width);
+        int y = Math.Clamp(cursor.Y - grabOffset.Y, screen.Top, Math.Max(screen.Top, taskbar.Top - height));
+        position = x;
+        if (pixelSize != scale)
+        {
+            pixelSize = scale;
+            Invalidate();
+        }
+
+        Bounds = new Rectangle(x, y, width, height);
+    }
+
+    private void FinishGrab(bool pet)
+    {
+        dragThreshold = null;
+        if (activity == PetActivity.Carried)
+        {
+            fallTop = Top;
+            fallSpeed = 0;
+            ChangeActivity(PetActivity.Falling);
+        }
+        else if (pet && activity != PetActivity.Falling)
         {
             ChangeActivity(PetActivity.Petted);
         }
@@ -98,13 +200,18 @@ sealed class PetWindow : Form
             return;
         }
 
-        if (!TryGetTaskbar(out Rectangle taskbar, out int scale))
+        if (!TryGetTaskbar(out Rectangle taskbar, out _, out int scale))
         {
             if (Visible)
             {
                 Hide();
             }
 
+            return;
+        }
+
+        if (dragThreshold.HasValue && activity != PetActivity.Carried)
+        {
             return;
         }
 
@@ -135,6 +242,26 @@ sealed class PetWindow : Form
         }
 
         position = x;
+        double y = taskbar.Top - height;
+        if (activity == PetActivity.Carried)
+        {
+            y = Top;
+        }
+        else if (activity == PetActivity.Falling)
+        {
+            double speedChange = FallAccelerationPerPixel * scale * elapsed;
+            fallTop += (fallSpeed + speedChange / 2) * elapsed;
+            fallSpeed += speedChange;
+            if (fallTop < y)
+            {
+                y = fallTop;
+            }
+            else
+            {
+                ChangeActivity(PetActivity.Landing);
+            }
+        }
+
         int nextFrame = PetArt.FrameAt(activity, activityTime);
         if (nextFrame != frame || scale != pixelSize || direction != previousDirection)
         {
@@ -143,7 +270,7 @@ sealed class PetWindow : Form
             Invalidate();
         }
 
-        var bounds = new Rectangle((int)Math.Round(x), taskbar.Top - height, width, height);
+        var bounds = new Rectangle((int)Math.Round(x), (int)Math.Round(y), width, height);
         if (bounds != Bounds)
         {
             Bounds = bounds;
@@ -152,6 +279,7 @@ sealed class PetWindow : Form
         if (!Visible)
         {
             Show();
+            TopMost = true;
         }
     }
 
@@ -188,6 +316,8 @@ sealed class PetWindow : Form
             PetActivity.Grooming => 2 + variation * 0.8,
             PetActivity.Stretching => 1.65 + variation * 0.35,
             PetActivity.Sleeping => 4 + variation * 2.5,
+            PetActivity.Carried or PetActivity.Falling => double.PositiveInfinity,
+            PetActivity.Landing => 0.29,
             _ => 0.95,
         };
 
@@ -241,19 +371,20 @@ sealed class PetWindow : Form
         }
     }
 
-    private static bool TryGetTaskbar(out Rectangle taskbar, out int scale)
+    private bool TryGetTaskbar(out Rectangle taskbar, out Rectangle screen, out int scale)
     {
         taskbar = Rectangle.Empty;
-        scale = 2;
+        screen = Rectangle.Empty;
+        scale = 0;
         IntPtr handle = FindWindow("Shell_TrayWnd", null);
         if (handle == IntPtr.Zero || !IsWindowVisible(handle) || !GetWindowRect(handle, out NativeRect rect))
         {
             return false;
         }
 
-        Rectangle screen = Screen.FromHandle(handle).Bounds;
+        screen = Screen.FromHandle(handle).Bounds;
         taskbar = Rectangle.Intersect(screen, Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom));
-        scale = Math.Max(2, (int)Math.Round(2 * GetDpiForWindow(handle) / 96.0));
+        scale = Math.Max(petSize, (int)Math.Round(petSize * GetDpiForWindow(handle) / 96.0));
 
         // The auto-hidden taskbar leaves a small strip inside the screen.
         return taskbar.Bottom >= screen.Bottom - 2 && taskbar.Height > 0 &&

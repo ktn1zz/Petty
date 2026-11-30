@@ -7,6 +7,9 @@
     Stretching,
     Sleeping,
     Petted,
+    Carried,
+    Falling,
+    Landing,
 }
 
 static class PetArt
@@ -42,6 +45,33 @@ static class PetArt
         ["..#++##++++##+#.....", "..####.....####....."],
         ["...#+++##++#........", "...####..###........"],
         ["....#++##++#........", "....####.###........"],
+    ];
+
+    private static readonly string[] AirborneBody =
+    [
+        ".....##+++++++##....",
+        "##...#++++++++#.....",
+        "#+####++++++++#.....",
+        ".##+#++++++++#......",
+        "....#++++o++++#.....",
+    ];
+
+    private static readonly string[][] CarriedPaws =
+    [
+        ["....#++##+++#+#.....", "....#++#.####+#.....", "....####....###....."],
+        ["....#++##+++#+#.....", "....####.##.#+#.....", ".........##.###....."],
+    ];
+
+    private static readonly string[][] FallingPaws =
+    [
+        ["...##++##++++##.....", "..#++####....#+#....", "..####.......###...."],
+        ["...#+++##+++##......", "...####.####++#.....", "...........####....."],
+    ];
+
+    private static readonly string[][] LandingDust =
+    [
+        ["....", "..d.", ".dd."],
+        ["..d.", "d...", "..d."],
     ];
 
     private static readonly string[] SittingBody =
@@ -172,6 +202,9 @@ static class PetArt
         },
         PetActivity.Sleeping => (int)(seconds * 4) % 6,
         PetActivity.Petted => (int)(seconds * 8),
+        PetActivity.Carried => (int)(seconds * 6) % CarriedPaws.Length,
+        PetActivity.Falling => (int)(seconds * 13) % FallingPaws.Length,
+        PetActivity.Landing => seconds < 0.08 ? 0 : seconds < 0.18 ? 1 : 2,
         _ => 0,
     };
 
@@ -184,6 +217,7 @@ static class PetArt
         using var pink = new SolidBrush(Color.FromArgb(223, 72, 109));
         using var pinkHighlight = new SolidBrush(Color.FromArgb(255, 159, 183));
         using var blue = new SolidBrush(Color.FromArgb(102, 133, 199));
+        using var dust = new SolidBrush(Color.FromArgb(194, 161, 142));
 
         void PaintRow(string row, int x, int y, bool flip = false)
         {
@@ -198,6 +232,7 @@ static class PetArt
                     'h' => pink,
                     'H' => pinkHighlight,
                     'z' => blue,
+                    'd' => dust,
                     _ => null,
                 };
 
@@ -243,10 +278,29 @@ static class PetArt
             return;
         }
 
-        bool walking = activity == PetActivity.Walking;
-        string[] body = walking ? WalkingBody : SittingBody;
-        int pawsHeight = walking ? WalkingPaws[frame].Length : 0;
-        int headY = Height - Head.Length - body.Length - pawsHeight;
+        if (activity == PetActivity.Landing && frame < LandingDust.Length)
+        {
+            PaintRows(StretchCrouch, (Width - StretchCrouch[0].Length) / 2,
+                Height - StretchCrouch.Length, facingLeft);
+            PaintRows(LandingDust[frame], 0, Height - 3);
+            PaintRows(LandingDust[frame], Width - 4, Height - 3, flip: true);
+            return;
+        }
+
+        string[] body = activity switch
+        {
+            PetActivity.Walking => WalkingBody,
+            PetActivity.Carried or PetActivity.Falling => AirborneBody,
+            _ => SittingBody,
+        };
+        string[]? paws = activity switch
+        {
+            PetActivity.Walking => WalkingPaws[frame],
+            PetActivity.Carried => CarriedPaws[frame],
+            PetActivity.Falling => FallingPaws[frame],
+            _ => null,
+        };
+        int headY = Height - Head.Length - body.Length - (paws?.Length ?? 0);
         string[]? eyes = activity switch
         {
             PetActivity.Petted => HappyEyes,
@@ -261,6 +315,8 @@ static class PetArt
             string pixels = row switch
             {
                 5 or 6 when eyes is not null => eyes[row - 5],
+                6 when activity == PetActivity.Falling => Head[5],
+                7 when activity == PetActivity.Falling => "...#++o++@@++o+++#..",
                 8 when tail is not null => tail[0],
                 _ => Head[row],
             };
@@ -274,12 +330,9 @@ static class PetArt
             PaintRow(pixels, CatX, bodyY++, facingLeft);
         }
 
-        if (walking)
+        if (paws is not null)
         {
-            foreach (string row in WalkingPaws[frame])
-            {
-                PaintRow(row, CatX, bodyY++, facingLeft);
-            }
+            PaintRows(paws, CatX, bodyY, facingLeft);
         }
         else if (activity == PetActivity.Grooming && frame > 0)
         {
