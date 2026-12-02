@@ -1,4 +1,5 @@
-﻿using System.Diagnostics;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security;
 using Microsoft.Win32;
@@ -31,7 +32,7 @@ sealed class PetWindow : Form
 {
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string AppName = "Petty";
-    private const int IdleActionsBetweenWalks = 3;
+    private const string SettingsKey = @"Software\Petty";
     private const int DefaultPetSize = 2;
     private const double FallAccelerationPerPixel = 720;
     private static readonly Color TransparentPixel = Color.Magenta;
@@ -45,8 +46,6 @@ sealed class PetWindow : Form
 
     private readonly System.Windows.Forms.Timer timer = new() { Interval = 25 };
     private readonly Stopwatch clock = Stopwatch.StartNew();
-    private readonly ContextMenuStrip menu = new();
-    private readonly ToolStripMenuItem startupItem = new("Start with Windows");
     private PetActivity activity;
     private double activityTime;
     private double activityDuration;
@@ -55,12 +54,20 @@ sealed class PetWindow : Form
     private Point grabOffset;
     private double fallTop;
     private double fallSpeed;
-    private int nextIdleAction;
-    private int idleActionsBeforeWalk = IdleActionsBetweenWalks;
+    private int idleActionsBeforeWalk;
+    private PetActivity? lastIdleAction;
+    private PetActivity? actionAfterLanding;
+    private double napCooldown = 18;
     private int direction = 1;
     private int frame;
-    private int petSize = DefaultPetSize;
     private int pixelSize = DefaultPetSize;
+    private readonly PetMenu petMenu;
+    private PetDefinition selectedPet = PetCatalog.Find(ReadPetSelection());
+
+    internal PetDefinition SelectedPet => selectedPet;
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    internal int PetSize { get; set; } = DefaultPetSize;
 
     public PetWindow()
     {
@@ -73,31 +80,7 @@ sealed class PetWindow : Form
         BackColor = TransparentPixel;
         TransparencyKey = TransparentPixel;
 
-        ToolStripMenuItem[] sizeItems = [new("Small"), new("Medium"), new("Large")];
-        sizeItems[DefaultPetSize - 1].Checked = true;
-        for (int index = 0; index < sizeItems.Length; index++)
-        {
-            ToolStripMenuItem item = sizeItems[index];
-            int size = index + 1;
-            item.Click += (_, _) =>
-            {
-                petSize = size;
-                foreach (ToolStripMenuItem sizeItem in sizeItems)
-                {
-                    sizeItem.Checked = sizeItem == item;
-                }
-            };
-        }
-
-        menu.Items.AddRange(sizeItems);
-        menu.Items.Add(new ToolStripSeparator());
-        startupItem.Click += (_, _) => ToggleStartup();
-        menu.Opening += (_, _) => RefreshStartupItem();
-        menu.Items.Add(startupItem);
-        menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("Exit", null, (_, _) => Close());
-        ContextMenuStrip = menu;
-
+        petMenu = new PetMenu(this);
         ChangeActivity(PetActivity.Sitting);
         timer.Tick += (_, _) => Tick();
         timer.Start();
@@ -136,6 +119,72 @@ sealed class PetWindow : Form
             DragTo(PointToScreen(e.Location));
             FinishGrab(pet: true);
         }
+    }
+
+    protected override void WndProc(ref Message message)
+    {
+        const int WmContextMenu = 0x007B;
+
+        if (message.Msg == WmContextMenu && !dragThreshold.HasValue)
+        {
+            petMenu.ShowForPet();
+            return;
+        }
+
+        base.WndProc(ref message);
+    }
+
+    internal void SelectPet(PetDefinition next)
+    {
+        if (next == selectedPet)
+        {
+            return;
+        }
+
+        selectedPet = next;
+        if (activity == PetActivity.Special)
+        {
+            ChangeActivity(PetActivity.Sitting);
+        }
+        else
+        {
+            frame = selectedPet.FrameAt(activity, activityTime);
+            Invalidate();
+        }
+
+        try
+        {
+            using RegistryKey settings = Registry.CurrentUser.CreateSubKey(SettingsKey);
+            settings.SetValue("Pet", next.Id, RegistryValueKind.String);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
+        {
+            Debug.WriteLine(ex);
+        }
+    }
+
+    private static string? ReadPetSelection()
+    {
+        try
+        {
+            using RegistryKey? settings = Registry.CurrentUser.OpenSubKey(SettingsKey);
+            return settings?.GetValue("Pet") as string;
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
+        {
+            return null;
+        }
+    }
+
+    internal void PlayMenuAction(PetActivity next)
+    {
+        if (activity is PetActivity.Carried or PetActivity.Falling or PetActivity.Landing)
+        {
+            actionAfterLanding = next;
+            return;
+        }
+
+        ChangeActivity(next);
     }
 
     protected override void OnMouseCaptureChanged(EventArgs e)
@@ -184,9 +233,9 @@ sealed class PetWindow : Form
             fallSpeed = 0;
             ChangeActivity(PetActivity.Falling);
         }
-        else if (pet && activity != PetActivity.Falling)
+        else if (pet)
         {
-            ChangeActivity(PetActivity.Petted);
+            PlayMenuAction(PetActivity.Petted);
         }
     }
 
@@ -195,13 +244,13 @@ sealed class PetWindow : Form
         double elapsed = Math.Min(clock.Elapsed.TotalSeconds, 0.1);
         clock.Restart();
 
-        if (menu.Visible)
-        {
-            return;
-        }
-
         if (!TryGetTaskbar(out Rectangle taskbar, out _, out int scale))
         {
+            if (petMenu.Visible)
+            {
+                petMenu.Hide();
+            }
+
             if (Visible)
             {
                 Hide();
@@ -215,6 +264,7 @@ sealed class PetWindow : Form
             return;
         }
 
+        napCooldown = Math.Max(0, napCooldown - elapsed);
         activityTime += elapsed;
         if (activityTime >= activityDuration)
         {
@@ -224,12 +274,23 @@ sealed class PetWindow : Form
         int width = PetArt.Width * scale;
         int height = PetArt.Height * scale;
         int right = taskbar.Right - width;
-        double x = position ?? taskbar.Left + (right - taskbar.Left) * 0.1;
-        int previousDirection = direction;
-        if (activity == PetActivity.Walking)
+        if (position is null)
         {
-            x += direction * 18 * scale * elapsed;
+            double fraction = 0.15 + Random.Shared.NextDouble() * 0.7;
+            position = taskbar.Left + (right - taskbar.Left) * fraction;
+            direction = fraction < 0.5 ? 1 : -1;
         }
+
+        double x = position.Value;
+        int previousDirection = direction;
+        double speed = activity switch
+        {
+            PetActivity.Walking => selectedPet.WalkSpeed,
+            PetActivity.Special when activityTime >= 0.2 && activityTime < activityDuration - 0.3 =>
+                selectedPet.SpecialSpeed,
+            _ => 0,
+        };
+        x += direction * speed * scale * elapsed;
 
         x = Math.Clamp(x, taskbar.Left, right);
         if (x == right)
@@ -262,7 +323,7 @@ sealed class PetWindow : Form
             }
         }
 
-        int nextFrame = PetArt.FrameAt(activity, activityTime);
+        int nextFrame = selectedPet.FrameAt(activity, activityTime);
         if (nextFrame != frame || scale != pixelSize || direction != previousDirection)
         {
             frame = nextFrame;
@@ -281,10 +342,19 @@ sealed class PetWindow : Form
             Show();
             TopMost = true;
         }
+
+        petMenu.FollowPet();
     }
 
     private void AdvanceActivity()
     {
+        if (activity == PetActivity.Landing && actionAfterLanding is PetActivity requested)
+        {
+            actionAfterLanding = null;
+            ChangeActivity(requested);
+            return;
+        }
+
         if (activity != PetActivity.Sitting)
         {
             ChangeActivity(PetActivity.Sitting);
@@ -293,13 +363,23 @@ sealed class PetWindow : Form
 
         if (idleActionsBeforeWalk == 0)
         {
-            idleActionsBeforeWalk = IdleActionsBetweenWalks;
+            idleActionsBeforeWalk = Random.Shared.Next(1, 3);
             ChangeActivity(PetActivity.Walking);
             return;
         }
 
-        ChangeActivity(IdleActions[nextIdleAction]);
-        nextIdleAction = (nextIdleAction + 1) % IdleActions.Length;
+        Span<PetActivity> choices = stackalloc PetActivity[IdleActions.Length];
+        int choiceCount = 0;
+        foreach (PetActivity candidate in IdleActions)
+        {
+            if (candidate != lastIdleAction && (candidate != PetActivity.Sleeping || napCooldown == 0))
+            {
+                choices[choiceCount++] = candidate;
+            }
+        }
+
+        PetActivity next = choices[Random.Shared.Next(choiceCount)];
+        ChangeActivity(next);
         idleActionsBeforeWalk--;
     }
 
@@ -310,16 +390,27 @@ sealed class PetWindow : Form
         double variation = Random.Shared.NextDouble();
         activityDuration = next switch
         {
-            PetActivity.Walking => 1.45 + variation,
-            PetActivity.Sitting => 1.1 + variation * 0.7,
+            PetActivity.Walking => 1.8 + variation * 1.7,
+            PetActivity.Sitting => 0.7 + variation * 0.7,
             PetActivity.TailFlick => 1.5 + variation * 0.65,
             PetActivity.Grooming => 2 + variation * 0.8,
             PetActivity.Stretching => 1.65 + variation * 0.35,
             PetActivity.Sleeping => 4 + variation * 2.5,
             PetActivity.Carried or PetActivity.Falling => double.PositiveInfinity,
             PetActivity.Landing => 0.29,
+            PetActivity.Special => selectedPet.SpecialDuration,
             _ => 0.95,
         };
+
+        if (next is PetActivity.TailFlick or PetActivity.Grooming or PetActivity.Stretching or PetActivity.Sleeping)
+        {
+            lastIdleAction = next;
+        }
+
+        if (next == PetActivity.Sleeping)
+        {
+            napCooldown = activityDuration + Random.Shared.Next(25, 41);
+        }
 
         frame = 0;
         Invalidate();
@@ -328,27 +419,24 @@ sealed class PetWindow : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         base.OnPaint(e);
-        PetArt.Draw(e.Graphics, activity, frame, direction, pixelSize);
+        selectedPet.Draw(e.Graphics, activity, frame, direction, pixelSize);
     }
 
-    private void RefreshStartupItem()
+    internal bool? ReadStartup()
     {
         try
         {
             using RegistryKey? key = Registry.CurrentUser.OpenSubKey(RunKey);
-            startupItem.Checked = key?.GetValue(AppName) is string { Length: > 0 };
-            startupItem.Enabled = true;
+            return key?.GetValue(AppName) is string { Length: > 0 };
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
         {
-            startupItem.Enabled = false;
+            return null;
         }
     }
 
-    private void ToggleStartup()
+    internal bool SetStartup(bool enable)
     {
-        bool enable = !startupItem.Checked;
-
         try
         {
             if (enable)
@@ -362,12 +450,11 @@ sealed class PetWindow : Form
                 key?.DeleteValue(AppName, throwOnMissingValue: false);
             }
 
-            startupItem.Checked = enable;
+            return true;
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or SecurityException or IOException)
         {
-            MessageBox.Show(this, "Petty could not change the startup setting.", AppName,
-                MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
         }
     }
 
@@ -384,7 +471,7 @@ sealed class PetWindow : Form
 
         screen = Screen.FromHandle(handle).Bounds;
         taskbar = Rectangle.Intersect(screen, Rectangle.FromLTRB(rect.Left, rect.Top, rect.Right, rect.Bottom));
-        scale = Math.Max(petSize, (int)Math.Round(petSize * GetDpiForWindow(handle) / 96.0));
+        scale = Math.Max(PetSize, (int)Math.Round(PetSize * GetDpiForWindow(handle) / 96.0));
 
         // The auto-hidden taskbar leaves a small strip inside the screen.
         return taskbar.Bottom >= screen.Bottom - 2 && taskbar.Height > 0 &&
@@ -396,7 +483,7 @@ sealed class PetWindow : Form
         if (disposing)
         {
             timer.Dispose();
-            menu.Dispose();
+            petMenu.Dispose();
         }
 
         base.Dispose(disposing);

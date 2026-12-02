@@ -1,4 +1,4 @@
-﻿enum PetActivity
+enum PetActivity
 {
     Walking,
     Sitting,
@@ -10,6 +10,7 @@
     Carried,
     Falling,
     Landing,
+    Special,
 }
 
 static class PetArt
